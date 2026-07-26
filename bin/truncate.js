@@ -3,7 +3,7 @@ const errorAndExit = require('../lib/exit.js')
 const { findCorestore, noticeStorage } = require('../lib/find-corestore.js')
 
 module.exports = async function cmd (src, options) {
-  const { version, storage } = options
+  const { version } = options
 
   if (version === undefined) {
     errorAndExit('--version option is required')
