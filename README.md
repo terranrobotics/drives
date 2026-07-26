@@ -24,6 +24,10 @@ Commands:
   rm <src> <path>          Delete a file
   info <key>               Show info about the Hyperdrive
   purge <key>              Delete all local storage of the drive
+  truncate <src>           Truncate a Hyperdrive to a specific version
+  history <src> [path]     List historical changes to a Hyperdrive
+  diff <src> <from> [to]   Compare two Hyperdrive versions
+  extract <src> <path>     Extract a file from a Hyperdrive version
 ```
 
 ## API
@@ -66,6 +70,16 @@ Use `--live` for real-time mirroring.
 
 Use `--dry-run` to disable writing changes. There is `--help` for more.
 
+Use `--journal /path/to/sync.jsonl` to append a machine-readable record after
+each completed sync. Each record includes wall-clock start and completion
+times, source and destination versions before and after the sync, and the
+changed paths. Keep the journal outside any mirrored local directory.
+
+Use `--batch` when the destination is a Hyperdrive to commit all changes in a
+mirror pass as one atomic append batch. A batch can still span multiple
+Hyperdrive version numbers; the journal records the exact before/after range.
+In live mode, each filesystem watch event becomes one batch.
+
 Note: it ignores `.drives`, `.git`, `.github`, `.DS_Store`, and `package-lock.json` entries.
 
 #### List files
@@ -100,6 +114,40 @@ For security, requests to `/.drives/*` are rejected, so mind the storage locatio
 ```bash
 drives info <my-drive-key>
 ```
+
+#### Inspect version history
+
+List all historical changes to a file without checking out every drive
+version:
+
+```bash
+drives history <my-drive-key> /path/to/file.py
+drives history <my-drive-key> --prefix /package --reverse --limit 20 --json
+```
+
+Add `--hash` to download historical file blobs and include their SHA-256
+hashes. Without `--hash`, history reads only the metadata core.
+
+Compare two versions:
+
+```bash
+drives diff <my-drive-key> 120 135
+drives diff <my-drive-key> 120 --prefix /package --json
+```
+
+Extract a file exactly as it existed at a version. Output is binary-safe:
+
+```bash
+drives extract <my-drive-key> /path/to/file.py --version 120
+drives extract <my-drive-key> /image.png --version 120 --output image.png
+```
+
+Hyperdrive versions do not contain wall-clock timestamps. A mirror journal
+provides that mapping for future syncs, but cannot reconstruct timestamps for
+older versions. It records when files were synchronized, not when a running
+process imported them; Python processes that lazily import from a mutable
+mirror still need import-time instrumentation or immutable release directories
+for exact runtime provenance.
 
 ## License
 

@@ -1,4 +1,5 @@
 const path = require('path')
+const fs = require('fs/promises')
 const { once } = require('events')
 const Hyperdrive = require('hyperdrive')
 const Localdrive = require('localdrive')
@@ -18,6 +19,7 @@ module.exports = async function cmd (src, dst, options = {}) {
   if (options.prefix && typeof options.prefix !== 'string') errorAndExit('--prefix <path> must be a string')
   if (options.storage && typeof options.storage !== 'string') errorAndExit('--storage <path> must be a string')
   if (options.filter && !Array.isArray(options.filter)) errorAndExit('--filter [ignore...] must be an array')
+  if (options.journal && typeof options.journal !== 'string') errorAndExit('--journal <path> must be a string')
 
   // For tests, testing on localhost testnet
   const bootstrap = options.bootstrap
@@ -35,6 +37,19 @@ module.exports = async function cmd (src, dst, options = {}) {
 
   await source.ready()
   await destination.ready()
+
+  if (options.batch && !(destination instanceof Hyperdrive)) {
+    errorAndExit('--batch requires a Hyperdrive destination')
+  }
+
+  const journal = options.journal ? path.resolve(options.journal) : null
+  if (journal) {
+    for (const [arg, drive] of [[src, source], [dst, destination]]) {
+      if (drive instanceof Localdrive && isWithin(path.resolve(arg), journal)) {
+        errorAndExit('--journal must be outside mirrored local directories')
+      }
+    }
+  }
 
   if (options.version) {
     const version = parseInt(options.version, 10)
@@ -76,14 +91,33 @@ module.exports = async function cmd (src, dst, options = {}) {
   const filter = generateFilter(options.filter)
 
   const mirror = async function () {
-    const m = source.mirror(destination, { prefix, filter, dryRun })
+    const startedAt = new Date().toISOString()
+    const sourceVersionBefore = driveVersion(source)
+    const destinationVersionBefore = driveVersion(destination)
+    const changes = []
+    const m = source.mirror(destination, { prefix, filter, dryRun, batch: !!options.batch })
 
     for await (const diff of m) {
+      changes.push(journalDiff(diff))
       if (options.silent) {
         status(formatDiff(diff), { clear: true })
       } else {
         console.log(formatDiff(diff))
       }
+    }
+
+    if (journal) {
+      await appendJournal(journal, {
+        startedAt,
+        completedAt: new Date().toISOString(),
+        source: journalDrive(src, source, sourceVersionBefore),
+        destination: journalDrive(dst, destination, destinationVersionBefore),
+        dryRun: !!dryRun,
+        batch: !!options.batch,
+        prefix,
+        changes,
+        count: m.count
+      })
     }
 
     if (first) {
@@ -120,6 +154,12 @@ module.exports = async function cmd (src, dst, options = {}) {
   }
 
   for await (const { diff } of watcher) {
+    const startedAt = new Date().toISOString()
+    const sourceVersionBefore = driveVersion(source)
+    const destinationVersionBefore = driveVersion(destination)
+    const changes = []
+    const writeDestination = options.batch ? destination.batch() : destination
+
     for (const { key } of diff) {
       if (!filter(key)) continue
 
@@ -139,6 +179,7 @@ module.exports = async function cmd (src, dst, options = {}) {
           ? 'remove'
           : isNew ? 'add' : 'change'
       }
+      changes.push(journalDiff(diffObj))
 
       if (options.silent) {
         status(formatDiff(diffObj), { clear: true })
@@ -149,15 +190,34 @@ module.exports = async function cmd (src, dst, options = {}) {
       if (dryRun) continue
 
       if (isDelete) {
-        await destination.del(key)
+        await writeDestination.del(key)
       } else if (srcEntry.value.linkname) {
-        await destination.symlink(key, srcEntry.value.linkname)
+        await writeDestination.symlink(key, srcEntry.value.linkname)
       } else {
         await pipeline(
           source.createReadStream(srcEntry),
-          destination.createWriteStream(key, { executable: srcEntry.value.executable, metadata: srcEntry.value.metadata })
+          writeDestination.createWriteStream(key, { executable: srcEntry.value.executable, metadata: srcEntry.value.metadata })
         )
       }
+    }
+
+    if (options.batch) {
+      if (dryRun) await writeDestination.close()
+      else await writeDestination.flush()
+    }
+
+    if (journal && changes.length) {
+      await appendJournal(journal, {
+        startedAt,
+        completedAt: new Date().toISOString(),
+        source: journalDrive(src, source, sourceVersionBefore),
+        destination: journalDrive(dst, destination, destinationVersionBefore),
+        dryRun: !!dryRun,
+        batch: !!options.batch,
+        prefix,
+        changes,
+        count: countChanges(changes)
+      })
     }
   }
 }
@@ -253,4 +313,43 @@ function sizeEquals (srcEntry, dstEntry) {
   if (!srcBlob || !dstBlob) return false
 
   return srcBlob.byteLength === dstBlob.byteLength
+}
+
+function driveVersion (drive) {
+  return Number.isSafeInteger(drive.version) ? drive.version : null
+}
+
+function journalDrive (arg, drive, versionBefore) {
+  const type = getDriveType(drive)
+  return {
+    type,
+    id: getDrivePath(arg, type),
+    versionBefore,
+    versionAfter: driveVersion(drive)
+  }
+}
+
+function journalDiff (diff) {
+  return {
+    type: diff.op,
+    path: diff.key,
+    bytesRemoved: diff.bytesRemoved,
+    bytesAdded: diff.bytesAdded
+  }
+}
+
+function countChanges (changes) {
+  const count = { files: changes.length, add: 0, remove: 0, change: 0 }
+  for (const change of changes) count[change.type]++
+  return count
+}
+
+async function appendJournal (filename, record) {
+  await fs.mkdir(path.dirname(filename), { recursive: true })
+  await fs.appendFile(filename, JSON.stringify(record) + '\n')
+}
+
+function isWithin (directory, filename) {
+  const relative = path.relative(directory, filename)
+  return relative === '' || (!relative.startsWith('..' + path.sep) && relative !== '..' && !path.isAbsolute(relative))
 }
